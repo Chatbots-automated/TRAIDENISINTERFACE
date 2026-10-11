@@ -8,6 +8,7 @@
  * ============================================================================
  */
 
+import { appLogger } from './appLogger';
 import { db } from './database';
 import type { ParsedDocument, ParseTier, ParseStatus } from '../types';
 
@@ -448,6 +449,17 @@ export async function saveParseJobAttempt(input: SaveParseJobAttemptInput): Prom
   }
 }
 
+// one log record per finished document read / analysis, however many status updates arrive for it
+const loggedOutcomes = new Set<string>();
+function logOutcomeOnce(key: string, ok: boolean, okText: string, failText: string, action: string, metadata: Record<string, any>): void {
+  if (loggedOutcomes.has(key)) return;
+  loggedOutcomes.add(key);
+  void appLogger.logEvent({
+    category: 'document', action: ok ? action : `${action}_nepavyko`, level: ok ? 'info' : 'error',
+    message: ok ? okText : failText, metadata,
+  });
+}
+
 export async function updateParseJobAttempt(
   id: string | null | undefined,
   updates: UpdateParseJobAttemptInput
@@ -455,6 +467,14 @@ export async function updateParseJobAttempt(
   if (!id) return;
   const payload = toParseJobPayload(updates);
   if (Object.keys(payload).length === 0) return;
+  if ((updates as any).completed_at) {
+    const status = String((updates as any).status || '').toUpperCase();
+    const ok = !['ERROR', 'FAILED', 'CANCELLED'].includes(status);
+    const error = String((updates as any).error_message || '');
+    logOutcomeOnce(`parse:${id}`, ok, 'Dokumentų analizė: dokumentas nuskaitytas (LlamaParse)',
+      `Dokumentų analizė: dokumento nuskaityti nepavyko${error ? ` – ${error.slice(0, 300)}` : ''}`, 'dokumentas_nuskaitytas',
+      { nuskaitymo_irasas: id, busena: status, klaida: error || null });
+  }
 
   const { error } = await db
     .from(PARSE_JOBS_COLLECTION)
@@ -677,6 +697,12 @@ export async function updateExtractionRun(
   const resolvedFileInput = updates.file_input || updates.request_json?.file_input || null;
   const status = updates.extract_status ? String(updates.extract_status).toUpperCase() : '';
   const isCompleted = ['COMPLETED', 'SUCCESS', 'SUCCEEDED', 'PARTIAL_SUCCESS'].includes(status);
+  if (isCompleted || ['FAILED', 'ERROR', 'CANCELLED'].includes(status)) {
+    const error = String(updates.error_message || '');
+    logOutcomeOnce(`extract:${id}`, isCompleted, `Dokumentų analizė: duomenys ištraukti iš dokumento${status === 'PARTIAL_SUCCESS' ? ' (iš dalies)' : ''}`,
+      `Dokumentų analizė: duomenų ištraukti nepavyko${error ? ` – ${error.slice(0, 300)}` : ''}`, 'dokumento_duomenys_istraukti',
+      { analizes_irasas: id, busena: status, failas: resolvedFileInput, klaida: error || null });
+  }
 
   if ('file_input' in updates || resolvedFileInput) payload.file_input = resolvedFileInput;
   if ('extract_job_id' in updates) payload.extract_job_id = updates.extract_job_id || null;

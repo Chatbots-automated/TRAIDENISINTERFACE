@@ -273,6 +273,17 @@ class AppLogger {
     });
   }
 
+  /** One finished group of actions, described in a sentence a person can read; the details go to metadata. */
+  async logEvent(params: {
+    category: LogCategory;
+    action: string;
+    message: string;
+    level?: LogLevel;
+    metadata?: Record<string, any>;
+  }): Promise<void> {
+    await this.log({ level: params.level || 'info', category: params.category, action: params.action, message: params.message, metadata: params.metadata });
+  }
+
   async logSystem(params: {
     action: string;
     message?: string;
