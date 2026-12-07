@@ -1,6 +1,7 @@
 import type Anthropic from '@anthropic-ai/sdk';
 import { anthropicProxy } from './anthropicProxyClient';
 import { db } from './database';
+import { appLogger } from './appLogger';
 import { getInstructionVariable } from './instructionsService';
 import { getClaudeModel } from './modelSettingsService';
 
@@ -411,7 +412,34 @@ async function followStream(stream: MessageStreamLike, onLive?: (live: AnalysisL
   return stream.finalMessage();
 }
 
+const ANALYSIS_NAMES: Record<InternetAnalysisId, string> = { kainos: 'Kainų prognozė', nafta: 'Nafta ir stirenas', politika: 'Rinkos įvykiai' };
+
+/** Runs one analysis and leaves one log record about it: model, web searches, tokens, duration, or why it failed. */
 export async function runInternetAnalysis(analysisId: InternetAnalysisId, onLive?: (live: AnalysisLive) => void): Promise<void> {
+  const began = Date.now();
+  let last: AnalysisLive = { searches: [], sources: [], text: '' };
+  const seconds = () => Math.round((Date.now() - began) / 100) / 10;
+  try {
+    const done = await runInternetAnalysisInner(analysisId, (live) => { last = live; onLive?.(live); });
+    void appLogger.logEvent({
+      category: 'document', action: 'rinkos_analize_sugeneruota',
+      message: `Sugeneruota žaliavų analizė „${ANALYSIS_NAMES[analysisId]}“: interneto paieškų ${last.searches.length}, žetonų ${done.inputTokens + done.outputTokens}, ${seconds()} s`,
+      metadata: { analize: analysisId, modelis: done.model, paieskos: last.searches, saltiniai: last.sources.slice(0, 40), ivesties_zetonai: done.inputTokens, isvesties_zetonai: done.outputTokens, atsakymo_simboliu: done.chars, pabaigos_priezastis: done.stopReason, trukme_s: seconds() },
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (!message.includes('jau vykdoma')) {
+      void appLogger.logEvent({
+        category: 'document', action: 'rinkos_analize_nepavyko', level: 'error',
+        message: `Žaliavų analizė „${ANALYSIS_NAMES[analysisId]}“ nesugeneruota: ${message.slice(0, 300)}`,
+        metadata: { analize: analysisId, klaida: message, paieskos: last.searches, trukme_s: seconds() },
+      });
+    }
+    throw err;
+  }
+}
+
+async function runInternetAnalysisInner(analysisId: InternetAnalysisId, onLive?: (live: AnalysisLive) => void): Promise<{ model: string; inputTokens: number; outputTokens: number; chars: number; stopReason: string | null }> {
   if (inFlightAnalyses.has(analysisId)) {
     throw new Error('Ši analizė jau vykdoma. Palaukite kol baigsis.');
   }
@@ -467,6 +495,7 @@ export async function runInternetAnalysis(analysisId: InternetAnalysisId, onLive
       .eq('id', analysisId);
 
     if (error) throw error;
+    return { model: String(model), inputTokens: inputTokens || 0, outputTokens: outputTokens || 0, chars: content.length, stopReason: (response as any).stop_reason || null };
   } catch (err: unknown) {
     if (err && typeof err === 'object' && 'status' in err) {
       const apiErr = err as { status?: number | string; name?: string; headers?: unknown; message?: string };
